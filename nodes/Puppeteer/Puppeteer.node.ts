@@ -13,7 +13,7 @@ import { makeResolverFromLegacyOptions, NodeVM } from '@n8n/vm2';
 import puppeteer from 'puppeteer-extra';
 import pluginStealth from 'puppeteer-extra-plugin-stealth';
 //@ts-ignore
-import pluginHumanTyping from 'puppeteer-extra-plugin-human-typing'; 
+import pluginHumanTyping from 'puppeteer-extra-plugin-human-typing';
 import {
 	type Browser,
 	type Device,
@@ -23,6 +23,7 @@ import {
 	type PDFOptions,
 	type PuppeteerLifeCycleEvent,
 	type ScreenshotOptions,
+	type HTTPResponse,
 } from 'puppeteer';
 
 import { nodeDescription } from './Puppeteer.node.options';
@@ -81,10 +82,11 @@ async function handleError(
 	this: IExecuteFunctions,
 	error: Error,
 	itemIndex: number,
+	closePageOnError: boolean,
 	url?: string,
 	page?: Page,
 ): Promise<INodeExecutionData[]> {
-	if (page) {
+	if (page && !page.isClosed() && closePageOnError) {
 		try {
 			await page.close();
 		} catch (closeError) {
@@ -156,6 +158,7 @@ async function runCustomScript(
 	items: INodeExecutionData[],
 	browser: Browser,
 	page: Page,
+	closePageOnError: boolean,
 ): Promise<INodeExecutionData[]> {
 	const scriptCode = this.getNodeParameter('scriptCode', itemIndex) as string;
 	const context = {
@@ -200,6 +203,7 @@ async function runCustomScript(
 					'Custom script must return an array of items. Please ensure your script returns an array, e.g., return [{ key: value }].',
 				),
 				itemIndex,
+				closePageOnError,
 				undefined,
 				page,
 			);
@@ -207,39 +211,44 @@ async function runCustomScript(
 
 		return this.helpers.normalizeItems(scriptResult);
 	} catch (error) {
-		return handleError.call(this, error as Error, itemIndex, undefined, page);
+		return handleError.call(this, error as Error, itemIndex, closePageOnError, undefined, page);
 	}
 }
 
 async function processPageOperation(
 	this: IExecuteFunctions,
 	operation: string,
-	url: URL,
 	page: Page,
 	itemIndex: number,
 	options: IDataObject,
+	closePageOnError: boolean,
+	url?: URL,
 ): Promise<INodeExecutionData[]> {
 	const waitUntil = options.waitUntil as PuppeteerLifeCycleEvent;
 	const timeout = options.timeout as number;
 
+	let response: HTTPResponse | null = null;
 	try {
-		const response = await page.goto(url.toString(), {
-			waitUntil,
-			timeout,
-		});
+		if (url) {
+			response = await page.goto(url.toString(), {
+				waitUntil,
+				timeout,
+			});
 
-		const headers = await response?.headers();
-		const statusCode = response?.status();
-
-		if (!response || (statusCode && statusCode >= 400)) {
-			return handleError.call(
-				this,
-				new Error(`Request failed with status code ${statusCode || 0}`),
-				itemIndex,
-				url.toString(),
-				page,
-			);
+			if (!response || (response.status() >= 400)) {
+				return handleError.call(
+					this,
+					new Error(`Request failed with status code ${response?.status() || 0}`),
+					itemIndex,
+					closePageOnError,
+					url.toString(),
+					page,
+				);
+			}
 		}
+		const headers = response?.headers();
+		const statusCode = response?.status();
+		const finalUrl = url?.toString() ?? page.url();
 
 		if (operation === 'getPageContent') {
 			const body = await page.content();
@@ -248,7 +257,7 @@ async function processPageOperation(
 					body,
 					headers,
 					statusCode,
-					url: url.toString(),
+					url: finalUrl,
 				},
 				pairedItem: {
 					item: itemIndex,
@@ -285,6 +294,7 @@ async function processPageOperation(
 				}
 
 				if (fileName) {
+					// @ts-ignore
 					screenshotOptions.path = fileName;
 				}
 
@@ -300,7 +310,7 @@ async function processPageOperation(
 						json: {
 							headers,
 							statusCode,
-							url: url.toString(),
+							url: finalUrl,
 						},
 						pairedItem: {
 							item: itemIndex,
@@ -308,7 +318,7 @@ async function processPageOperation(
 					}];
 				}
 			} catch (error) {
-				return handleError.call(this, error as Error, itemIndex, url.toString(), page);
+				return handleError.call(this, error as Error, itemIndex, closePageOnError, finalUrl, page);
 			}
 		}
 
@@ -410,7 +420,7 @@ async function processPageOperation(
 						json: {
 							headers,
 							statusCode,
-							url: url.toString(),
+							url: finalUrl,
 						},
 						pairedItem: {
 							item: itemIndex,
@@ -418,7 +428,7 @@ async function processPageOperation(
 					}];
 				}
 			} catch (error) {
-				return handleError.call(this, error as Error, itemIndex, url.toString(), page);
+				return handleError.call(this, error as Error, itemIndex, closePageOnError, finalUrl, page);
 			}
 		}
 
@@ -426,11 +436,12 @@ async function processPageOperation(
 			this,
 			new Error(`Unsupported operation: ${operation}`),
 			itemIndex,
-			url.toString(),
+			closePageOnError,
+			finalUrl,
 			page,
 		);
 	} catch (error) {
-		return handleError.call(this, error as Error, itemIndex, url.toString(), page);
+		return handleError.call(this, error as Error, itemIndex, closePageOnError, url?.toString(), page);
 	}
 }
 
@@ -480,6 +491,8 @@ export class Puppeteer implements INodeType {
 		const device = options.device as string;
 		const protocolTimeout = options.protocolTimeout as number;
 		let batchSize = options.batchSize as number;
+		const closePageOnError = options.closePageOnError !== false;
+		const isPersistentSession = !!browserWSEndpoint;
 
 		if (!Number.isInteger(batchSize) || batchSize < 1) {
 			batchSize = 1;
@@ -545,7 +558,16 @@ export class Puppeteer implements INodeType {
 		): Promise<INodeExecutionData[]> => {
 			let page: Page | undefined;
 			try {
-				page = await browser.newPage();
+				if (isPersistentSession) {
+					const pages = await browser.pages();
+					if (pages.length === 0) {
+						throw new NodeOperationError(this.getNode(), 'No open pages found in the connected browser session.');
+					}
+					page = pages[pages.length - 1];
+				} else {
+					page = await browser.newPage();
+				}
+
 				await handleOptions.call(this, itemIndex, items, browser, page);
 
 				if (operation === 'runCustomScript') {
@@ -558,18 +580,18 @@ export class Puppeteer implements INodeType {
 						items,
 						browser,
 						page,
+						closePageOnError,
 					);
 				}
-					const urlString = this.getNodeParameter('url', itemIndex) as string;
+				const urlString = this.getNodeParameter('url', itemIndex) as string;
+				let url: URL | undefined = undefined;
+				if (urlString) {
 					const queryParametersOptions = this.getNodeParameter(
 						'queryParameters',
 						itemIndex,
 						{},
 					) as IDataObject;
-
 					const queryParameters = (queryParametersOptions.parameters as QueryParameter[]) || [];
-					let url: URL;
-
 					try {
 						url = new URL(urlString);
 						for (const queryParameter of queryParameters) {
@@ -580,33 +602,39 @@ export class Puppeteer implements INodeType {
 							this,
 							new Error(`Invalid URL: ${urlString}`),
 							itemIndex,
+							closePageOnError,
 							urlString,
 							page,
 						);
 					}
+				} else if (!isPersistentSession) {
+					throw new NodeOperationError(this.getNode(), 'URL is a required field for this operation when not using a Browser WebSocket Endpoint.');
+				}
 
-					console.log(
-						`Processing ${itemIndex + 1} of ${items.length}: [${operation}]${device ? ` [${device}] ` : ' '}${url}`,
-					);
+				console.log(
+					`Processing ${itemIndex + 1} of ${items.length}: [${operation}]${device ? ` [${device}] ` : ' '}${url ? url.toString() : 'on current page'}`,
+				);
 
-					return await processPageOperation.call(
-						this,
-						operation,
-						url,
-						page,
-						itemIndex,
-						options,
-					);
+				return await processPageOperation.call(
+					this,
+					operation,
+					page,
+					itemIndex,
+					options,
+					closePageOnError,
+					url,
+				);
 			} catch (error) {
 				return handleError.call(
 					this,
 					error as Error,
 					itemIndex,
+					closePageOnError,
 					undefined,
 					page,
 				);
 			} finally {
-				if (page) {
+				if (page && !page.isClosed() && !isPersistentSession) {
 					try {
 						await page.close();
 					} catch (error) {
@@ -633,7 +661,7 @@ export class Puppeteer implements INodeType {
 						await browser.disconnect();
 					} else {
 						await browser.close();
-					}	
+					}
 				} catch (error) {
 					console.error('Error closing browser:', error);
 				}
