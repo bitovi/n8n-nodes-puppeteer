@@ -19,7 +19,8 @@
     "lint": "tslint -p tsconfig.json -c tslint.json",
     "lintfix": "tslint --fix -p tsconfig.json -c tslint.json",
     "nodelinter": "nodelinter",
-    "watch": "tsc --watch"
+    "watch": "tsc --watch",
+    "test": "jest"
   },
   "files": [
     "dist"
@@ -49,7 +50,10 @@
     "gulp": "^5.0.0",
     "n8n-workflow": "*",
     "prettier": "^3.4.2",
-    "typescript": "^5.7.2"
+    "typescript": "^5.7.2",
+    "@types/jest": "^30.0.0",
+    "ts-jest": "^29.4.0",
+    "jest": "^30.0.5"
   },
   "peerDependencies": {
     "n8n-workflow": "*"
